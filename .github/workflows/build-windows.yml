@@ -1,0 +1,227 @@
+name: Build Windows x64
+
+# Upload one Unity project ZIP to the repository root or to Incoming/ on main.
+# The workflow unpacks it, commits the project to main, builds Windows x64 and publishes an artifact.
+# Manual run without a ZIP builds the repository as it is.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "*.zip"
+      - "Incoming/*.zip"
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Optional ZIP to unpack first, e.g. Incoming/project.zip. Empty = build as it is."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # Activation through the Unity account. Values come from GitHub Secrets and are masked in logs.
+  UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+  UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check Unity secrets are set (values are not printed)
+        run: |
+          if [ -z "$UNITY_EMAIL" ] || [ -z "$UNITY_PASSWORD" ]; then
+            echo "::error::Secrets UNITY_EMAIL and UNITY_PASSWORD are missing. See BUILD.md."
+            exit 1
+          fi
+          echo "Unity secrets are present."
+
+      - name: Find and unpack project ZIP
+        id: unpack
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ZIP="$ZIP_INPUT"
+          if [ -z "$ZIP" ]; then
+            FOUND=(*.zip Incoming/*.zip)
+            if [ ${#FOUND[@]} -eq 0 ]; then
+              echo "No project ZIP found. Building the repository as it is."
+              exit 0
+            fi
+            if [ ${#FOUND[@]} -gt 1 ]; then
+              echo "::error::Upload one project ZIP per run. Found: ${FOUND[*]}"
+              exit 1
+            fi
+            ZIP="${FOUND[0]}"
+          fi
+          echo "Unpacking $ZIP"
+          cat > "$RUNNER_TEMP/safe_unzip.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Safe ZIP extractor for PISSTAL Unity project archives.
+
+          Rejects: missing/non-zip files, oversize archives, too many files, absolute
+          paths, '..' traversal, drive letters, symlinks, zip bombs (total size and
+          compression ratio), and archives that are not a Unity project.
+          Usage: safe_unzip.py <archive.zip> <dest_dir>
+          Exit code 0 = ok, 1 = rejected/failed.
+          """
+          import os, stat, sys, zipfile
+
+          MAX_ARCHIVE_BYTES = 2 * 1024**3        # 2 GiB compressed
+          MAX_TOTAL_BYTES = 8 * 1024**3          # 8 GiB uncompressed
+          MAX_FILES = 200_000
+          MAX_RATIO = 200                        # per-file uncompressed/compressed
+          MAX_FILE_BYTES = 1 * 1024**3
+          REQUIRED = ("Assets/", "Packages/manifest.json", "ProjectSettings/ProjectVersion.txt")
+
+
+          class Rejected(Exception):
+              pass
+
+
+          def _is_symlink(info):
+              return stat.S_ISLNK(info.external_attr >> 16)
+
+
+          def _check_member(info, dest_real):
+              name = info.filename.replace("\\", "/")
+              if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
+                  raise Rejected(f"absolute path: {info.filename}")
+              if any(p == ".." for p in name.split("/")):
+                  raise Rejected(f"path traversal: {info.filename}")
+              if "\x00" in name:
+                  raise Rejected("NUL in path")
+              if _is_symlink(info):
+                  raise Rejected(f"symlink not allowed: {info.filename}")
+              target = os.path.realpath(os.path.join(dest_real, name))
+              if target != dest_real and not target.startswith(dest_real + os.sep):
+                  raise Rejected(f"escapes destination: {info.filename}")
+              if info.file_size > MAX_FILE_BYTES:
+                  raise Rejected(f"file too large: {info.filename}")
+              if info.compress_size > 0 and info.file_size / info.compress_size > MAX_RATIO and info.file_size > 10 * 1024**2:
+                  raise Rejected(f"suspicious compression ratio: {info.filename}")
+              return name, target
+
+
+          def safe_extract(archive, dest):
+              if not os.path.isfile(archive):
+                  raise Rejected(f"archive not found: {archive}")
+              if os.path.getsize(archive) > MAX_ARCHIVE_BYTES:
+                  raise Rejected("archive too large")
+              if not zipfile.is_zipfile(archive):
+                  raise Rejected("not a valid ZIP file")
+              os.makedirs(dest, exist_ok=True)
+              dest_real = os.path.realpath(dest)
+              with zipfile.ZipFile(archive) as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_FILES:
+                      raise Rejected(f"too many entries: {len(infos)}")
+                  if sum(i.file_size for i in infos) > MAX_TOTAL_BYTES:
+                      raise Rejected("total uncompressed size too large")
+                  plan = [(i, *_check_member(i, dest_real)) for i in infos]
+                  # Handle archives wrapped in a single top-level folder.
+                  names = [n for _, n, _ in plan if n]
+                  tops = {n.split("/")[0] for n in names}
+                  strip = ""
+                  if len(tops) == 1 and not any(n == next(iter(tops)) for n in names if "/" not in n):
+                      top = next(iter(tops)) + "/"
+                      if any(n.startswith(top + "Assets/") for n in names):
+                          strip = top
+                  written = 0
+                  for info, name, _ in plan:
+                      rel = name[len(strip):] if strip and name.startswith(strip) else name
+                      if not rel:
+                          continue
+                      target = os.path.realpath(os.path.join(dest_real, rel))
+                      if target != dest_real and not target.startswith(dest_real + os.sep):
+                          raise Rejected(f"escapes destination: {name}")
+                      if info.is_dir():
+                          os.makedirs(target, exist_ok=True)
+                          continue
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info) as src, open(target, "wb") as out:
+                          n = 0
+                          while chunk := src.read(1 << 20):
+                              n += len(chunk)
+                              written += len(chunk)
+                              if n > info.file_size or written > MAX_TOTAL_BYTES:
+                                  raise Rejected("size exceeded while extracting (zip bomb?)")
+                              out.write(chunk)
+              for req in REQUIRED:
+                  p = os.path.join(dest_real, req)
+                  if not (os.path.isdir(p) if req.endswith("/") else os.path.isfile(p)):
+                      raise Rejected(f"not a Unity project, missing: {req}")
+              return written
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) != 3:
+                  print(__doc__)
+                  sys.exit(1)
+              try:
+                  total = safe_extract(sys.argv[1], sys.argv[2])
+                  print(f"OK: extracted {total} bytes into {sys.argv[2]}")
+              except Rejected as e:
+                  print(f"REJECTED: {e}")
+                  sys.exit(1)
+          PYEOF
+          python3 "$RUNNER_TEMP/safe_unzip.py" "$ZIP" .
+          rm -f -- "$ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Commit unpacked project to main
+        if: steps.unpack.outputs.zip != ''
+        env:
+          ZIP_NAME: ${{ steps.unpack.outputs.zip }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing changed after unpacking."
+            exit 0
+          fi
+          git commit -m "Unpack ${ZIP_NAME} into repository"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-${{ hashFiles('Packages/manifest.json', 'ProjectSettings/ProjectVersion.txt') }}
+          restore-keys: Library-
+
+      - name: Build Windows x64 with game-ci
+        uses: game-ci/unity-builder@v4
+        with:
+          targetPlatform: StandaloneWindows64
+          buildName: PISSTAL
+          buildMethod: PISSTAL.EditorTools.BuildScript.BuildWindows64
+          allowDirtyBuild: true
+
+      - name: Verify PISSTAL.exe exists
+        run: test -f build/StandaloneWindows64/PISSTAL.exe
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd build/StandaloneWindows64
+          rm -rf *_BurstDebugInformation_DoNotShip *_BackUpThisFolder_ButDontShipItWithYourGame
+          if [ -f "$GITHUB_WORKSPACE/Documentation/PLAYER_README.txt" ]; then
+            cp "$GITHUB_WORKSPACE/Documentation/PLAYER_README.txt" README.txt
+          fi
+          zip -r "$GITHUB_WORKSPACE/PISSTAL-WINDOWS-x64.zip" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PISSTAL-WINDOWS-x64
+          path: PISSTAL-WINDOWS-x64.zip
